@@ -8,6 +8,7 @@
 #include <iostream>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #define CUDA_CHECK(call) do { \
@@ -130,7 +131,7 @@ inline int positive(const char* arg) {
 }
 
 template<class Launch>
-int run(int argc, char** argv, const char* name, Launch launch) {
+int run(int argc, char** argv, const char* name, Launch launch, bool check_small_shapes = true) {
     if (argc != 1 && argc != 4 && argc != 7) {
         std::cerr << "Usage: " << argv[0] << " [M N K [warmup repeats rounds]]\n";
         return EXIT_FAILURE;
@@ -147,8 +148,10 @@ int run(int argc, char** argv, const char* name, Launch launch) {
         std::cout << name << " on " << props.name << ": warmup=" << warmup
                   << " repeats=" << repeats << " rounds=" << rounds << '\n';
         // Small full checks include rectangular, edge, and partial K tiles.
-        for (Shape s : {Shape{1,1,1}, Shape{17,33,9}, Shape{65,67,17}, Shape{129,131,15}})
-            if (!run_case(s, launch, false, warmup, repeats, rounds)) return EXIT_FAILURE;
+        if (check_small_shapes) {
+            for (Shape s : {Shape{1,1,1}, Shape{17,33,9}, Shape{65,67,17}, Shape{129,131,15}})
+                if (!run_case(s, launch, false, warmup, repeats, rounds)) return EXIT_FAILURE;
+        }
         for (Shape s : sizes)
             if (!run_case(s, launch, true, warmup, repeats, rounds)) return EXIT_FAILURE;
         return EXIT_SUCCESS;
