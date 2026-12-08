@@ -22,61 +22,52 @@
 仅当实际地址满足 16 字节对齐且行内至少剩余 4 个元素时才使用向量读取，其余情况逐元素读取并对越界部分补零。N/K 不能被 4 整除时，部分行会走标量路径；4092 与 4096 均能被 4 整除。
 该实验不包含文章 Kernel 6 的 As 转置优化，也不保证比其他版本更快。
 
-## 编译运行
+## Kernel 6、10 和 11
 
-需要 CUDA Toolkit、兼容的主机 C++ 编译器和 NVIDIA GPU，无需链接 cuBLAS。
-在此目录下编译，保留同目录的公共头文件：
+| 源文件 | 每个 block 的线程数 | 主要对照 |
+| --- | ---: | --- |
+| [kernel6_AT.cu](kernel6_AT.cu) | 256 | A 搬入共享内存时转置，沿 K 维读取操作数 |
+| [kernel6_AT_float4.cu](kernel6_AT_float4.cu) | 256 | 保留 A 的转置布局，引入向量化读写 |
+| [kernel10.cu](kernel10.cu) | 128 | warp tiling。当前启用的循环先遍历 K 块内的 `t`，再遍历 4 个输出列子块，每次取 4 个 B；文件中保留了旧循环的注释 |
+| [kernel10_reuse_a.cu](kernel10_reuse_a.cu) | 128 | 同样按 `t` 复用 A，先取齐四组共 16 个 B，再更新输出 |
+| [kernel11.cu](kernel11.cu) | 128 | 两套 A/B 共享内存沿 K 交替使用。当前版本复用 8 个 A，每次取 4 个 B |
+| [kernel11_noreuseA_regMNDoubleBufferring.cu](kernel11_noreuseA_regMNDoubleBufferring.cu) | 128 | 先遍历输出列子块，再遍历 `t`，用两组寄存器交替预取下一步的 A/B |
 
-```sh
-nvcc -O3 -std=c++14 kernel5.cu -o kernel5
-./kernel5
-nvcc -O3 -std=c++14 kernel5_vectorize.cu -o kernel5_vectorize
-./kernel5_vectorize 4092 4092 4092
-nvcc -O3 -std=c++14 kernel5_float4.cu -o kernel5_float4
-./kernel5_float4 4092 4092 4092 10 50 5
+Kernel 10 和 11 的 block 输出为 128 × 128，每个 warp 负责 64 × 64，K 分块深度为 16。Kernel 11 每个 block 使用 32 KiB 共享内存。设计参考 [Si Böhm 的 SGEMM 优化记录](https://siboehm.com/articles/22/CUDA-MMM)。
+
+## 编译和运行
+
+每个源文件有独立入口。在配有 CUDA Toolkit 的机器上，从仓库根目录运行以下命令。这里的 `sm_90` 对应实验使用的 H100。
+
+```bash
+cd sgemm
+mkdir -p build
+nvcc -O3 -lineinfo -std=c++14 -arch=sm_90 kernel11.cu -o build/kernel11
+./build/kernel11 4092 4092 4092
+./build/kernel11 4096 4096 4096 10 20 5
 ```
 
-Windows 可使用 `-o kernel5.exe`，再运行 `.\kernel5.exe`。
+前三个参数依次为 M、N、K，后三个可选参数为预热次数、每轮启动次数和轮数，默认值为 10、50、5。Windows 下可用 `-o kernel11.exe` 指定可执行文件名。要检查目标 kernel 的向量化指令，可运行 `cuobjdump --dump-sass build/kernel11`。
 
-```sh
-# 自定义 M N K，以及预热次数、每轮重复次数、轮数
-./kernel5 257 511 129 10 50 5
-# 快速检查与短计时
-./kernel5 128 128 128 2 3 2
-```
-
-参数必须为 1～16384 的整数；大矩阵的实际上限仍受可用显存和内存限制。
-朴素 kernel 的默认完整测试可能耗时较长，可先指定小尺寸。
+**尺寸约束。** Kernel 6 的 float4 版以及 Kernel 10、11 实验使用对齐的向量读写，请选择 N 和 K 都能被 4 整除的输入。4092 和 4096 均满足。需要检查任意行宽或不足 4 个元素的尾部时，可使用带标量回退的 `kernel5_float4.cu`。
 
 ## 正确性与计时
 
-- 全部 9 个实现使用同一流程。固定随机种子 20261031，A、B、初始 C 为 [-1,1] 随机数据。
-- 小尺寸 `(1,1,1)`、`(17,33,9)`、`(65,67,17)`、`(129,131,15)` 全量对照 CPU double 累加参考，覆盖非方阵和边界分块。
-- 每个尺寸分别验证 `(alpha,beta)=(0.5,0.75)` 和 `(1,0)`，每次恢复初始 C。
-- 性能尺寸默认是 128、256、512、1024、2048、4096、4092 的方阵；各尺寸在计时前校验 64 个确定性采样位置（含首尾）。这是抽样检查，不是大矩阵的全量正确性证明。
-- 误差条件：`abs(actual-reference) <= 1e-3 + 1e-3*abs(reference)`，拒绝非有限输出。
-- 正式计时前预热 10 次并同步；每轮使用 CUDA Event 包住 50 次连续启动，共 5 轮。
-- 输出各轮单次平均耗时的中位数、最小值、最大值，以及按中位数计算的 GFLOPS。
-- 计时使用 alpha=1、beta=0，避免重复启动累积 C；分配、传输、正确性检查均排除在计时之外。
-- 连续重复使用同一批数据，结果反映这种缓存复用场景；未清空缓存或锁定 GPU 时钟。比较版本时应使用相同 GPU、编译参数和输入尺寸。
+[benchmark.cuh](benchmark.cuh) 用固定随机种子生成 A、B、初始 C。每个尺寸校验两组系数 `(alpha,beta)=(0.5,0.75)` 和 `(1,0)`，以 CPU double 累加为参考，容差为 `1e-3 + 1e-3 × abs(reference)`。
 
-流程参考 [Si Boehm 的 SGEMM 测试入口](https://github.com/siboehm/SGEMM_CUDA/blob/master/sgemm.cu)，这里使用 CPU 参考，并增加显式预热、多轮统计和非整齐尺寸检查。
+显式给出尺寸时，程序在计时前最多校验 64 个确定性采样位置，包含首尾元素。无参数时会先全量校验四个小尺寸，包括 `1×1×1` 和奇数行宽；上述受对齐约束的实验可能在这里提前退出，请按示例指定适用尺寸。
 
-## float4 对照与指令检查（H100）
+CUDA Event 只计 kernel 执行时间。每轮对连续启动取平均，报告各轮中位数、最小值、最大值和 GFLOPS。重复使用相同数据，比较版本时应统一设备、输入、编译选项和运行顺序。
 
-```sh
-for name in kernel5 kernel5_vectorize kernel5_float4; do
-    nvcc -O3 -std=c++14 -arch=sm_90 "${name}.cu" -o "$name" || break
-    "./$name" 4092 4092 4092 10 50 5 || break
-done
+## H100 上的 Kernel 11 对照
 
-# 同时测试完整分块，和触发部分标量回退的非对齐行宽
-./kernel5_float4 4096 4096 4096 10 50 5
-./kernel5_float4 257 511 129 10 50 5
+设备为 NVIDIA H100 NVL MIG 3g.47gb。每项对照使用临时源码副本，在同一设备交叉运行；每个版本运行 4 次，每次预热 10 次、每轮启动 20 次、共 5 轮。下表为四次运行各自中位数的中位数，单位为毫秒。两个实验的基线分别测量。
 
-# 输出 SASS，查看全局内存加载是否使用 LDG...128 指令
-cuobjdump --dump-sass kernel5_float4 > kernel5_float4.sass
-grep -E 'LDG.*128' kernel5_float4.sass
-```
+| 实验 | 实现 | 4092³ | 4096³ |
+| --- | --- | ---: | ---: |
+| B 的读取顺序 | 每次取 4 个 B | 8.759 | 8.746 |
+| B 的读取顺序 | 先取齐 16 个 B | 8.794 | 8.731 |
+| warp 搬运分工 | 128 线程共同搬运 | 8.632 | 8.612 |
+| warp 搬运分工 | 两组各 64 线程交错搬运与计算 | 9.435 | 9.432 |
 
-`sm_90` 针对 H100，其他 GPU 请使用对应架构。显式向量路径和标量回退会同时存在于二进制中，需结合目标 kernel 的反汇编确认；运行更快与否以相同条件下的实际计时为准。
+两种 B 读取顺序的耗时差小于 0.5%。按 64 线程分组后，两种尺寸的耗时都增加了约 9%。当前提交的 `kernel11.cu` 使用每次取 4 个 B、128 线程共同搬运的实现。

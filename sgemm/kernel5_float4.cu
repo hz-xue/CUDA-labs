@@ -58,7 +58,8 @@ __global__ void kernel5_float4(int M, int N, int K, float alpha,
         Bs[bRow][bCol + 2] = bv.z;
         Bs[bRow][bCol + 3] = bv.w;
         __syncthreads();
-
+	
+	#pragma unroll	
         for (int k = 0; k < BK; ++k) {
             for (int m = 0; m < TM; ++m) regM[m] = As[threadRow + m][k];
             for (int n = 0; n < TN; ++n) regN[n] = Bs[k][threadCol + n];
